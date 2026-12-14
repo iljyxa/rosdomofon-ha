@@ -8,6 +8,9 @@ BASE_URL = "https://rdba.rosdomofon.com"
 # Эндпоинты авторизации
 # noinspection SpellCheckingInspection
 SMS_REQUEST_URL = f"{BASE_URL}/abonents-service/api/v1/abonents/{{phone}}/sms"
+AUTH_METHODS_URL = f"{BASE_URL}/abonents-service/api/v1/abonents/{{phone}}/auth_available_methods"
+AUTH_CODE_URL = f"{BASE_URL}/abonents-service/api/v3/abonents/{{phone}}/auth_code"
+AUTH_STATUS_URL = f"{BASE_URL}/abonents-service/api/v1/abonents/{{phone}}/auth_status"
 # noinspection SpellCheckingInspection
 TOKEN_REQUEST_URL = f"{BASE_URL}/authserver-service/oauth/token"
 
@@ -19,6 +22,7 @@ LOCK_UNLOCK_URL = f"{BASE_URL}/rdas-service/api/v1/rdas/{{adapter_id}}/activate_
 
 # Параметры OAuth
 GRANT_TYPE_MOBILE = "mobile"
+GRANT_TYPE_CALLBACK = "mobile_callback"
 GRANT_TYPE_REFRESH = "refresh_token"
 # noinspection SpellCheckingInspection
 CLIENT_ID = "abonent"

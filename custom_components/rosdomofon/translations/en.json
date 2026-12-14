@@ -5,9 +5,21 @@
         "title": "Rosdomofon",
         "description": "Choose how to sign in.",
         "menu_options": {
+          "callback": "By calling to confirm",
           "phone": "By phone number (SMS)",
           "token": "By an existing refresh_token"
         }
+      },
+      "callback": {
+        "title": "Sign in by phone call",
+        "description": "Enter the phone number registered in Rosdomofon.",
+        "data": {
+          "phone": "Phone number"
+        }
+      },
+      "callback_confirm": {
+        "title": "Confirm your number by calling",
+        "description": "Call **{number}** from your registered phone. When Rosdomofon ends the call, select Submit. You had {seconds} seconds left when this form opened."
       },
       "phone": {
         "title": "Rosdomofon",
@@ -34,6 +46,13 @@
     "error": {
       "invalid_phone_length": "Phone number must contain 11 digits.",
       "invalid_phone_prefix": "Phone number must start with 7 (format 7XXXXXXXXXX).",
+      "cannot_connect": "Could not connect to Rosdomofon. Try again.",
+      "callback_unavailable": "Rosdomofon does not offer call confirmation for this number. Restart setup and choose an available sign-in method.",
+      "callback_service_error": "Rosdomofon returned an unexpected response. Try again.",
+      "callback_rate_limited": "Rosdomofon has limited the number of requests. Wait before trying again.",
+      "callback_pending": "Rosdomofon has not confirmed the call yet. Wait for the call to end, then select Submit again.",
+      "callback_expired": "The confirmation window expired. Submit this form to request a new number.",
+      "callback_token_failed": "Could not complete sign-in. Request a number for a new call.",
       "sms_failed": "Failed to send SMS. Please check the phone number and try again.",
       "invalid_code": "Invalid SMS code. Please try again.",
       "invalid_refresh_token": "Failed to exchange the refresh_token. Check that it was entered correctly and has not expired."
