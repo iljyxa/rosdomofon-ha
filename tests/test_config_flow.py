@@ -1,12 +1,25 @@
 """Тесты для config_flow.py интеграции rosdomofon."""
 
+from unittest.mock import Mock
+
 import pytest
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.core import HomeAssistant
 
-from custom_components.rosdomofon.const import DOMAIN
+from custom_components.rosdomofon import callback_auth, config_flow
+from custom_components.rosdomofon.const import BASE_URL, DOMAIN, TOKEN_REQUEST_URL
 
 pytestmark = pytest.mark.asyncio
+
+_CALLBACK_API_URL = f"{BASE_URL}/abonents-service/api"
+_CALLBACK_METHODS_URL = (
+    f"{_CALLBACK_API_URL}/v1/abonents/79991234567/auth_available_methods"
+    "?appName=rd_android&supportedMethods=callback%2Ccall%2Csms%2Ctelegram_or_sms%2Ctelegram"
+)
+_CALLBACK_CODE_URL = f"{_CALLBACK_API_URL}/v3/abonents/79991234567/auth_code"
+_CALLBACK_STATUS_URL = (
+    f"{_CALLBACK_API_URL}/v1/abonents/79991234567/auth_status?deliveryMethod=callback"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -34,12 +47,115 @@ async def _start_flow(hass: HomeAssistant):
 
 
 async def test_user_step_shows_menu(hass: HomeAssistant):
-    """Первый шаг должен предложить выбор между SMS и refresh_token."""
+    """Первый шаг предлагает все поддерживаемые способы входа."""
     result = await _start_flow(hass)
 
     assert result["type"] == data_entry_flow.FlowResultType.MENU
     assert result["step_id"] == "user"
-    assert set(result["menu_options"]) == {"phone", "token"}
+    assert set(result["menu_options"]) == {"callback", "phone", "token"}
+
+
+async def _start_callback(hass: HomeAssistant):
+    result = await _start_flow(hass)
+    flow_id = result["flow_id"]
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "callback"}
+    )
+    assert result["step_id"] == "callback"
+    return await hass.config_entries.flow.async_configure(
+        flow_id, {"phone": "8 (999) 123-45-67"}
+    )
+
+
+def _mock_callback_offer(aioclient_mock):
+    aioclient_mock.get(
+        _CALLBACK_METHODS_URL, json=[{"deliveryMethod": "callback", "requestTimeout": 60}]
+    )
+    aioclient_mock.post(
+        _CALLBACK_CODE_URL,
+        json={
+            "phone": "8 (800) 555-01-00",
+            "secret": "temporary-secret",
+            "triggeredMethod": "callback",
+        },
+    )
+
+
+async def test_callback_exchanges_token_only_after_confirmation(hass: HomeAssistant, aioclient_mock):
+    """Мастер показывает номер, а токен запрашивает только после подтверждения API."""
+    _mock_callback_offer(aioclient_mock)
+    aioclient_mock.get(_CALLBACK_STATUS_URL, json={"statusCode": 0})
+
+    result = await _start_callback(hass)
+    flow_id = result["flow_id"]
+    assert result["step_id"] == "callback_confirm"
+    assert result["description_placeholders"]["number"] == "+78005550100"
+    assert "temporary-secret" not in repr(result)
+    result = await hass.config_entries.flow.async_configure(flow_id, {})
+    assert result["errors"] == {"base": "callback_pending"}
+    assert len(aioclient_mock.mock_calls) == 3
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(_CALLBACK_STATUS_URL, json={"statusCode": 1})
+    aioclient_mock.post(TOKEN_REQUEST_URL, json={**_token_response(), "expires_in": "3600"})
+    result = await hass.config_entries.flow.async_configure(flow_id, {})
+    assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert result["data"]["phone"] == "79991234567"
+    assert result["data"]["token_data"]["expires_in"] == 3600
+    assert result["data"]["token_data"]["refresh_token"] == "new_refresh_token"
+    assert "timestamp" in result["data"]["token_data"]
+    assert aioclient_mock.mock_calls[-1][2] == {
+        "grant_type": "mobile_callback",
+        "client_id": "abonent",
+        "phone": "79991234567",
+        "secret": "temporary-secret",
+    }
+
+
+async def test_callback_unavailable_for_phone(hass: HomeAssistant, aioclient_mock):
+    """Мастер не запрашивает звонок у провайдера, предлагающего только SMS."""
+    aioclient_mock.get(_CALLBACK_METHODS_URL, json=[{"deliveryMethod": "sms"}])
+
+    result = await _start_callback(hass)
+
+    assert result["step_id"] == "callback"
+    assert result["errors"] == {"base": "callback_unavailable"}
+    assert len(aioclient_mock.mock_calls) == 1
+
+
+async def test_callback_expired_returns_to_phone_form(hass: HomeAssistant, aioclient_mock, monkeypatch):
+    """После дедлайна мастер предлагает новый звонок без проверки старого."""
+    clock = Mock()
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(callback_auth, "time", clock)
+    monkeypatch.setattr(config_flow, "time", clock)
+    _mock_callback_offer(aioclient_mock)
+    result = await _start_callback(hass)
+    flow_id = result["flow_id"]
+    clock.monotonic.return_value = 160
+
+    result = await hass.config_entries.flow.async_configure(flow_id, {})
+
+    assert result["step_id"] == "callback"
+    assert result["errors"] == {"base": "callback_expired"}
+    assert result["data_schema"]({}) == {"phone": "79991234567"}
+    assert len(aioclient_mock.mock_calls) == 2
+    result = await hass.config_entries.flow.async_configure(flow_id, {})
+    assert result["step_id"] == "callback_confirm"
+    assert len(aioclient_mock.mock_calls) == 4
+
+
+async def test_callback_requires_refresh_token(hass: HomeAssistant, aioclient_mock):
+    """Неполный ответ OAuth не создаёт запись интеграции."""
+    _mock_callback_offer(aioclient_mock)
+    aioclient_mock.get(_CALLBACK_STATUS_URL, json={"statusCode": 1})
+    aioclient_mock.post(TOKEN_REQUEST_URL, json={"access_token": "access", "expires_in": 3600})
+
+    result = await _start_callback(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    assert result["step_id"] == "callback"
+    assert result["errors"] == {"base": "callback_token_failed"}
 
 
 # --- Способ 1: номер телефона + SMS ---

@@ -1,17 +1,7 @@
-"""
-Поток настройки (Config Flow) интеграции Росдомофон.
-
-Поддерживаются два способа входа:
-1. По номеру телефона: пользователь вводит номер РФ, сервис отправляет SMS,
-   затем пользователь вводит код из SMS и интеграция получает OAuth-токен.
-2. По refresh_token: пользователь вводит готовый refresh_token (полученный,
-   например, из мобильного приложения), интеграция обменивает его на
-   access_token через oauth/token. Полезно, когда провайдер домофона
-   отключил подтверждение по SMS (звонок, MAX и т.д.), которое config flow
-   пока не умеет проходить напрямую.
-"""
+"""Настройка Росдомофона по подтверждающему звонку, SMS или refresh_token."""
 
 import logging
+import math
 import re
 import time
 
@@ -20,10 +10,17 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import aiohttp_client
 
+from .callback_auth import (
+    CallbackAuthError,
+    CallbackChallenge,
+    callback_confirmed,
+    request_callback,
+)
 from .const import (
     CLIENT_ID,
     COMPANY_NAME,
     DOMAIN,
+    GRANT_TYPE_CALLBACK,
     GRANT_TYPE_MOBILE,
     GRANT_TYPE_REFRESH,
     PHONE_LENGTH,
@@ -67,14 +64,79 @@ class RosdomofonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self):
         self._phone: str | None = None
         self._tok: dict | None = None
+        self._callback: CallbackChallenge | None = None
 
     # --- Шаг 0: Выбор способа входа ---
 
     async def async_step_user(self, user_input=None):
-        """Предлагает выбрать способ входа: по SMS или по готовому refresh_token."""
+        """Предлагает выбрать способ входа."""
         return self.async_show_menu(
             step_id="user",
-            menu_options=["phone", "token"],
+            menu_options=["callback", "phone", "token"],
+        )
+
+    async def async_step_callback(self, user_input=None):
+        """Запрашивает номер, на который нужно позвонить для подтверждения."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            phone = _normalize_phone(user_input["phone"])
+            error = _validate_phone(phone)
+            if error:
+                errors["phone"] = error
+            else:
+                session = aiohttp_client.async_get_clientsession(self.hass)
+                try:
+                    challenge = await request_callback(session, phone)
+                except CallbackAuthError as exc:
+                    errors["base"] = str(exc)
+                else:
+                    self._phone = phone
+                    self._callback = challenge
+                    return await self.async_step_callback_confirm()
+
+        return self._show_callback_form(errors)
+
+    def _show_callback_form(self, errors: dict[str, str]):
+        return self.async_show_form(
+            step_id="callback",
+            data_schema=vol.Schema({vol.Required("phone", default=self._phone or ""): str}),
+            errors=errors,
+        )
+
+    async def async_step_callback_confirm(self, user_input=None):
+        """Проверяет звонок перед обменом временного секрета на токены."""
+        challenge = self._callback
+        if challenge is None or self._phone is None:
+            return self._show_callback_form({})
+
+        errors: dict[str, str] = {}
+        if user_input is not None and time.monotonic() < challenge.deadline:
+            session = aiohttp_client.async_get_clientsession(self.hass)
+            try:
+                confirmed = await callback_confirmed(session, self._phone)
+            except CallbackAuthError as exc:
+                errors["base"] = str(exc)
+            else:
+                if self._callback is not challenge:
+                    return self._show_callback_form({})
+                if confirmed and time.monotonic() < challenge.deadline:
+                    self._callback = None
+                    self._tok = await self._exchange_callback(self._phone, challenge.secret)
+                    if self._tok is not None:
+                        return self._create_entry()
+                    return self._show_callback_form({"base": "callback_token_failed"})
+                errors["base"] = "callback_pending"
+
+        seconds = math.ceil(challenge.deadline - time.monotonic())
+        if seconds <= 0:
+            self._callback = None
+            return self._show_callback_form({"base": "callback_expired"})
+
+        return self.async_show_form(
+            step_id="callback_confirm",
+            data_schema=vol.Schema({}),
+            description_placeholders={"number": challenge.number, "seconds": str(seconds)},
+            errors=errors,
         )
 
     # --- Шаг 1а: Ввод номера телефона ---
@@ -204,19 +266,19 @@ class RosdomofonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 data=payload,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 timeout=_REQUEST_TIMEOUT,
+                allow_redirects=False,
             ) as resp:
                 if resp.status == 200:
                     _LOGGER.debug("Токен получен успешно (%s)", log_context)
                     return await resp.json()
                 _LOGGER.error(
-                    "Ошибка получения токена (%s): %d %s",
+                    "Ошибка получения токена (%s): HTTP %d",
                     log_context,
                     resp.status,
-                    await resp.text(),
                 )
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             # ValueError покрывает и ошибку разбора JSON в ответе (json.JSONDecodeError).
-            _LOGGER.error("Ошибка запроса токена (%s): %s", log_context, exc)
+            _LOGGER.error("Ошибка запроса токена (%s): %s", log_context, type(exc).__name__)
         return None
 
     async def _get_token(self, phone: str, sms_code: str) -> dict | None:
@@ -229,6 +291,30 @@ class RosdomofonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "company": COMPANY_NAME,
         }
         return await self._request_token(payload, "SMS")
+
+    async def _exchange_callback(self, phone: str, secret: str) -> dict | None:
+        """Обменивает подтверждённый звонком секрет на токены."""
+        token = await self._request_token(
+            {
+                "grant_type": GRANT_TYPE_CALLBACK,
+                "client_id": CLIENT_ID,
+                "phone": phone,
+                "secret": secret,
+            },
+            "callback",
+        )
+        if not isinstance(token, dict) or not all(
+            isinstance(token.get(key), str) and token[key].strip()
+            for key in ("access_token", "refresh_token")
+        ):
+            return None
+        try:
+            expires_in = int(token["expires_in"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if expires_in <= 0:
+            return None
+        return {**token, "expires_in": expires_in, "timestamp": int(time.time())}
 
     async def _exchange_refresh_token(self, refresh_token: str) -> dict | None:
         """Обменивает готовый refresh_token на access_token."""

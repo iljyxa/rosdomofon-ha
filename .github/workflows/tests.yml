@@ -62,7 +62,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ "${{ matrix.ha-version }}" = "latest" ]; then
-            pip install pytest-homeassistant-custom-component homeassistant ha-ffmpeg
+            # Фикстура Home Assistant использует US/Pacific, которого может
+            # не быть в системной базе часовых поясов раннера.
+            pip install pytest-homeassistant-custom-component homeassistant ha-ffmpeg tzdata
           else
             pip install \
               "pytest-homeassistant-custom-component==${{ matrix.phacc-version }}" \
